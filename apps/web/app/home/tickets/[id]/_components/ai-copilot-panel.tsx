@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useCallback } from 'react';
 
 import {
   Bot, Sparkles, RefreshCw, Copy, Check, Loader2,
@@ -46,11 +46,16 @@ const SENTIMENT_CONFIG: Record<string, { icon: any; label: string; color: string
 export function AiCopilotPanel({ ticketId, ticketTitle, ticketStatus, ticketType }: AiCopilotPanelProps) {
   const [analysis, setAnalysis] = useState<CopilotAnalysis | null>(null);
   const [loading, setLoading] = useState(false);
+  // Analysis runs on request only. It used to fire on every mount: ~12
+  // sequential DB queries plus an OpenAI call each time any agent opened a
+  // ticket, even below the xl breakpoint where this panel is hidden by CSS.
+  const [requested, setRequested] = useState(false);
   const [draftReply, setDraftReply] = useState('');
   const [draftLoading, setDraftLoading] = useState(false);
   const [copiedField, setCopiedField] = useState<string | null>(null);
 
   const fetchAnalysis = useCallback(async () => {
+    setRequested(true);
     setLoading(true);
     try {
       const res = await fetch('/api/ai/copilot', {
@@ -65,8 +70,6 @@ export function AiCopilotPanel({ ticketId, ticketTitle, ticketStatus, ticketType
     } catch { /* silent */ }
     setLoading(false);
   }, [ticketId]);
-
-  useEffect(() => { fetchAnalysis(); }, [fetchAnalysis]);
 
   const fetchDraftReply = async () => {
     setDraftLoading(true);
@@ -111,7 +114,18 @@ export function AiCopilotPanel({ ticketId, ticketTitle, ticketStatus, ticketType
       <ScrollArea className="flex-1">
         <div className="space-y-3 p-3">
 
-          {loading && !analysis ? (
+          {!requested ? (
+            <div className="flex flex-col items-center py-8 text-center">
+              <Bot className="mb-2 h-8 w-8 text-muted-foreground/30" />
+              <p className="mb-3 text-xs text-muted-foreground">
+                Resumen, sentimiento, respuesta sugerida y tickets similares
+              </p>
+              <Button variant="outline" size="sm" className="gap-1.5 text-xs" onClick={fetchAnalysis}>
+                <Sparkles className="h-3 w-3" />
+                Analizar ticket
+              </Button>
+            </div>
+          ) : loading && !analysis ? (
             <div className="flex flex-col items-center py-8">
               <Loader2 className="mb-2 h-6 w-6 animate-spin text-indigo-500" />
               <p className="text-xs text-muted-foreground">Analizando ticket...</p>

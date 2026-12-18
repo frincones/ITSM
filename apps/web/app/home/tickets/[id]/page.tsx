@@ -2,6 +2,7 @@ import { notFound } from 'next/navigation';
 
 import { getSupabaseServerClient } from '@kit/supabase/server-client';
 
+import { requireUserInServerComponent } from '~/lib/server/require-user-in-server-component';
 import { addFollower, listFollowers } from '~/lib/services/ticket-followers.service';
 
 import { TicketDetailClient } from './_components/ticket-detail-client';
@@ -19,10 +20,12 @@ export default async function TicketDetailPage({
   const client = getSupabaseServerClient();
 
   // ---------- Round 1: auth + ticket in parallel ----------
-  // The ticket query gates everything else (we need organization_id), but
-  // auth.getUser() can run alongside it instead of after.
-  const [authResult, ticketResult] = await Promise.all([
-    client.auth.getUser(),
+  // The ticket query gates everything else (we need organization_id).
+  // requireUserInServerComponent is cached per request: the /home layout
+  // already resolved it, so this costs no extra call to Auth (the old
+  // client.auth.getUser() went over the network on every open).
+  const [authClaims, ticketResult] = await Promise.all([
+    requireUserInServerComponent(),
     client
       .from('tickets')
       .select('*')
@@ -33,7 +36,7 @@ export default async function TicketDetailPage({
 
   const ticket = ticketResult.data;
   const ticketError = ticketResult.error;
-  const authUser = authResult.data.user;
+  const authUser = authClaims?.sub ? { id: authClaims.sub } : null;
 
   console.log('[TicketDetail] Ticket query result:', {
     hasData: !!ticket,
