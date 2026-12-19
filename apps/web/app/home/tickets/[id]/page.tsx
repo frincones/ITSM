@@ -3,9 +3,17 @@ import { notFound } from 'next/navigation';
 import { getSupabaseServerClient } from '@kit/supabase/server-client';
 
 import { requireUserInServerComponent } from '~/lib/server/require-user-in-server-component';
-import { addFollower, listFollowers } from '~/lib/services/ticket-followers.service';
+import {
+  addFollower,
+  type TicketFollower,
+} from '~/lib/services/ticket-followers.service';
 
 import { TicketDetailClient } from './_components/ticket-detail-client';
+
+type RpcUntyped = (
+  fn: string,
+  args?: Record<string, unknown>,
+) => Promise<{ data: unknown; error: { message: string } | null }>;
 
 interface TicketDetailPageProps {
   params: Promise<{ id: string }>;
@@ -19,139 +27,63 @@ export default async function TicketDetailPage({
 
   const client = getSupabaseServerClient();
 
-  // ---------- Round 1: auth + ticket in parallel ----------
-  // The ticket query gates everything else (we need organization_id).
-  // requireUserInServerComponent is cached per request: the /home layout
-  // already resolved it, so this costs no extra call to Auth (the old
-  // client.auth.getUser() went over the network on every open).
-  const [authClaims, ticketResult] = await Promise.all([
+  // ---------- One round trip: auth (cached) + everything else ----------
+  // get_ticket_detail (migration 00091) returns the ticket and every related
+  // list this page needs in ONE request, under the caller's RLS. It replaced
+  // ~18 separate PostgREST requests (ticket, followups, tasks, solutions,
+  // attachments, agents, groups, categories, orgs, org users, agent links,
+  // followers, requester, conversation, portal activity, readonly agents,
+  // messages), each of which costs ~1 s on the current Supabase compute.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  type Row = any;
+  type TicketDetailBundle = {
+    ticket: Row;
+    agent_record: { id: string; role: string; tenant_id: string } | null;
+    followups: Row[];
+    tasks: Row[];
+    solutions: Row[];
+    attachments: Row[];
+    staff_agents: Row[];
+    readonly_agents: Row[];
+    groups: Row[];
+    categories: Row[];
+    organizations: Row[];
+    org_user_ids: string[];
+    agent_org_ids: string[];
+    followers: TicketFollower[];
+    requester: Row | null;
+    portal_conversation: Array<Record<string, unknown>>;
+    portal_activity: Array<Record<string, unknown>>;
+  };
+
+  const [authClaims, bundleResult] = await Promise.all([
     requireUserInServerComponent(),
-    client
-      .from('tickets')
-      .select('*')
-      .eq('id', id)
-      .is('deleted_at', null)
-      .single(),
+    // Not in the generated Database types yet (added in 00091).
+    (client.rpc.bind(client) as unknown as RpcUntyped)('get_ticket_detail', {
+      p_ticket_id: id,
+    }),
   ]);
 
-  const ticket = ticketResult.data;
-  const ticketError = ticketResult.error;
+  const bundle = (bundleResult.data ?? null) as TicketDetailBundle | null;
+  const ticket = bundle?.ticket ?? null;
   const authUser = authClaims?.sub ? { id: authClaims.sub } : null;
 
   console.log('[TicketDetail] Ticket query result:', {
     hasData: !!ticket,
-    error: ticketError?.message ?? null,
+    error: bundleResult.error?.message ?? null,
     ticketId: ticket?.id,
-    title: ticket?.title,
     status: ticket?.status,
   });
 
-  if (ticketError || !ticket) {
+  if (bundleResult.error || !bundle || !ticket) {
     console.error('[TicketDetail] Ticket not found, calling notFound()');
     notFound();
   }
 
-  // ---------- Round 2: every dependent query in parallel ----------
-  // Previously this code ran sequentially: agent role → cross-org guard →
-  // listFollowers → big Promise.all → requester contact → conversation
-  // lookup → portal activity. That was 5–7 round-trips before render.
-  // Everything below only needs `id`, `authUser.id`, and `ticket.*` —
-  // which we already have — so they can all fly at once.
-  console.log('[TicketDetail] Fetching related data...');
-
-  const [
-    agentRecordResult,
-    followupsResult,
-    tasksResult,
-    solutionsResult,
-    attachmentsResult,
-    staffAgentsResult,
-    groupsResult,
-    categoriesResult,
-    organizationsResult,
-    orgUsersOfTicketOrg,
-    agentOrgLinks,
-    followersResultRaw,
-    requesterResult,
-    conversationsResult,
-    portalActivityResult,
-  ] = await Promise.all([
-    authUser
-      ? client
-          .from('agents')
-          .select('id, role, tenant_id')
-          .eq('user_id', authUser.id)
-          .maybeSingle()
-      : Promise.resolve({ data: null as { id: string; role: string; tenant_id: string } | null }),
-    client.from('ticket_followups').select('*').eq('ticket_id', id).order('created_at', { ascending: true }),
-    client.from('ticket_tasks').select('*').eq('ticket_id', id).order('created_at', { ascending: true }),
-    client.from('ticket_solutions').select('*').eq('ticket_id', id).order('created_at', { ascending: true }),
-    client.from('ticket_attachments').select('*').eq('ticket_id', id).order('created_at', { ascending: true }),
-    // TDX staff — always available as assignees
-    client
-      .from('agents')
-      .select('id, user_id, name, avatar_url, email, role')
-      .in('role', ['admin', 'supervisor', 'agent'])
-      .eq('is_active', true)
-      .order('name'),
-    client.from('groups').select('id, name').order('name'),
-    client.from('categories').select('id, name').order('name'),
-    client.from('organizations').select('id, name').eq('is_active', true).order('name'),
-    // Users of the ticket's organization (used both as the scoped-view
-    // source AND as the cross-org access check for the current user).
-    ticket.organization_id
-      ? client
-          .from('organization_users')
-          .select('user_id')
-          .eq('organization_id', ticket.organization_id)
-          .eq('is_active', true)
-          .not('user_id', 'is', null)
-      : Promise.resolve({ data: [] as { user_id: string }[] }),
-    // Agents explicitly linked to the ticket's org (same dual purpose).
-    ticket.organization_id
-      ? client
-          .from('agent_organizations')
-          .select('agent_id')
-          .eq('organization_id', ticket.organization_id)
-      : Promise.resolve({ data: [] as { agent_id: string }[] }),
-    // Followers list — only meaningful for staff but cheap enough that
-    // fetching it unconditionally beats branching on userRole, which we
-    // don't know yet at this point in the flow.
-    listFollowers(client, id),
-    // Requester contact (joined by email — there's no FK to contacts).
-    ticket.requester_email
-      ? client
-          .from('contacts')
-          .select('id, name, email, phone, company')
-          .eq('email', ticket.requester_email)
-          .maybeSingle()
-      : Promise.resolve({ data: null }),
-    // Portal conversation id — we still need a second round trip for
-    // inbox_messages if a conversation exists, but that's rare so it
-    // stays out of the hot path.
-    client
-      .from('inbox_conversations')
-      .select('id')
-      .eq('ticket_id', id)
-      .limit(1),
-    // Portal activity log (only when the requester has an email).
-    ticket.organization_id && ticket.requester_email
-      ? client
-          .from('portal_activity_log')
-          .select('id, event_type, event_data, page_url, created_at, session_id')
-          .eq('organization_id', ticket.organization_id)
-          .eq('user_email', ticket.requester_email)
-          .order('created_at', { ascending: true })
-          .limit(100)
-      : Promise.resolve({ data: [] as Array<Record<string, unknown>> }),
-  ]);
-
   // ---------- Resolve current user role from the fetched record ----------
-  const agentRecord = agentRecordResult.data as
-    | { id: string; role: string; tenant_id: string }
-    | null;
+  const agentRecord = bundle.agent_record;
   let userRole: 'admin' | 'agent' | 'client' = 'client';
-  let currentAgentId: string | null = agentRecord?.id ?? null;
+  const currentAgentId: string | null = agentRecord?.id ?? null;
   if (agentRecord?.role === 'admin' || agentRecord?.role === 'supervisor') {
     userRole = 'admin';
   } else if (agentRecord?.role === 'agent') {
@@ -161,10 +93,11 @@ export default async function TicketDetailPage({
   }
 
   // ---------- Cross-org access guard ----------
-  // Derive access from the data we already have — the
-  // organization_users / agent_organizations lists were fetched for the
-  // scoped-view merge anyway, so reusing them here avoids two extra
-  // round-trips per client request.
+  // Uses the organization_users / agent_organizations lists that came back
+  // in the bundle (they also feed the scoped assignee list below).
+  const orgUserIdList = bundle.org_user_ids ?? [];
+  const agentOrgIdList = bundle.agent_org_ids ?? [];
+
   if (authUser && userRole === 'client') {
     const ticketOrgId = (ticket as { organization_id: string | null }).organization_id;
 
@@ -173,14 +106,9 @@ export default async function TicketDetailPage({
       notFound();
     }
 
-    const userInOrgViaPortal = (orgUsersOfTicketOrg.data ?? []).some(
-      (r: { user_id: string | null }) => r.user_id === authUser.id,
-    );
+    const userInOrgViaPortal = orgUserIdList.includes(authUser.id);
     const userInOrgViaAgentLink =
-      Boolean(currentAgentId) &&
-      (agentOrgLinks.data ?? []).some(
-        (r: { agent_id: string }) => r.agent_id === currentAgentId,
-      );
+      Boolean(currentAgentId) && agentOrgIdList.includes(currentAgentId as string);
 
     if (!userInOrgViaPortal && !userInOrgViaAgentLink) {
       console.warn('[TicketDetail] cross-org access blocked', {
@@ -193,7 +121,7 @@ export default async function TicketDetailPage({
   }
 
   // Followers visible only to TDX staff; the fetch already happened.
-  const followers = userRole === 'client' ? [] : (followersResultRaw ?? []);
+  const followers = userRole === 'client' ? [] : (bundle.followers ?? []);
 
   // Auto-follow on view (fire-and-forget): any agent who opens a ticket
   // becomes a follower so future updates reach them. Idempotent.
@@ -206,39 +134,12 @@ export default async function TicketDetailPage({
     }).catch(() => {});
   }
 
-  // Merge: TDX staff + any agents belonging to the ticket's org (readonly clients of that org,
-  // plus agents explicitly linked via agent_organizations).
-  const staffAgents = staffAgentsResult.data ?? [];
-  const orgUserIds = new Set(
-    (orgUsersOfTicketOrg.data ?? []).map((r: any) => r.user_id as string),
-  );
-  const linkedAgentIds = new Set(
-    (agentOrgLinks.data ?? []).map((r: any) => r.agent_id as string),
-  );
+  // Merge: TDX staff + readonly agents of the ticket's org (portal users of
+  // that org, plus agents explicitly linked via agent_organizations).
+  const staffAgents = bundle.staff_agents ?? [];
+  const scopedReadonlyAgents = bundle.readonly_agents ?? [];
 
-  let scopedReadonlyAgents: typeof staffAgents = [];
-  if (orgUserIds.size > 0 || linkedAgentIds.size > 0) {
-    const { data: orgReadonly } = await client
-      .from('agents')
-      .select('id, user_id, name, avatar_url, email, role')
-      .eq('is_active', true)
-      .eq('role', 'readonly')
-      .or(
-        [
-          orgUserIds.size > 0
-            ? `user_id.in.(${[...orgUserIds].join(',')})`
-            : null,
-          linkedAgentIds.size > 0
-            ? `id.in.(${[...linkedAgentIds].join(',')})`
-            : null,
-        ]
-          .filter(Boolean)
-          .join(','),
-      );
-    scopedReadonlyAgents = orgReadonly ?? [];
-  }
-
-  const mergedAgentsMap = new Map<string, (typeof staffAgents)[number]>();
+  const mergedAgentsMap = new Map<string, Row>();
   [...staffAgents, ...scopedReadonlyAgents].forEach((a) => {
     if (a?.id) mergedAgentsMap.set(a.id, a);
   });
@@ -246,54 +147,43 @@ export default async function TicketDetailPage({
     data: [...mergedAgentsMap.values()].sort((a, b) =>
       (a.name ?? '').localeCompare(b.name ?? ''),
     ),
-    error: staffAgentsResult.error,
   };
+  const groupsResult = { data: bundle.groups ?? [] };
+  const categoriesResult = { data: bundle.categories ?? [] };
+  const organizationsResult = { data: bundle.organizations ?? [] };
+  const followupsResult = { data: bundle.followups ?? [] };
+  const tasksResult = { data: bundle.tasks ?? [] };
+  const solutionsResult = { data: bundle.solutions ?? [] };
+  const attachmentsResult = { data: bundle.attachments ?? [] };
 
   console.log('[TicketDetail] Related data:', {
-    followups: followupsResult.data?.length ?? 0,
-    followupsError: followupsResult.error?.message ?? null,
-    tasks: tasksResult.data?.length ?? 0,
-    solutions: solutionsResult.data?.length ?? 0,
-    attachments: attachmentsResult.data?.length ?? 0,
-    agents: agentsResult.data?.length ?? 0,
-    agentsError: agentsResult.error?.message ?? null,
-    groups: groupsResult.data?.length ?? 0,
-    categories: categoriesResult.data?.length ?? 0,
+    followups: followupsResult.data.length,
+    tasks: tasksResult.data.length,
+    solutions: solutionsResult.data.length,
+    attachments: attachmentsResult.data.length,
+    agents: agentsResult.data.length,
+    groups: groupsResult.data.length,
+    categories: categoriesResult.data.length,
   });
 
   // ---------- Resolve relations safely ----------
   const assignedAgent = ticket.assigned_agent_id
-    ? (agentsResult.data ?? []).find((a: any) => a.id === ticket.assigned_agent_id) ?? null
+    ? agentsResult.data.find((a: any) => a.id === ticket.assigned_agent_id) ?? null
     : null;
 
   const assignedGroup = ticket.assigned_group_id
-    ? (groupsResult.data ?? []).find((g: any) => g.id === ticket.assigned_group_id) ?? null
+    ? groupsResult.data.find((g: any) => g.id === ticket.assigned_group_id) ?? null
     : null;
 
   const category = ticket.category_id
-    ? (categoriesResult.data ?? []).find((c: any) => c.id === ticket.category_id) ?? null
+    ? categoriesResult.data.find((c: any) => c.id === ticket.category_id) ?? null
     : null;
 
-  // ---------- Requester (already fetched in Round 2) ----------
-  const requester = requesterResult.data ?? null;
-
-  // ---------- Portal activity log (already fetched in Round 2) ----------
-  const portalActivity = portalActivityResult.data ?? [];
-
-  // ---------- Portal conversation messages (depends on conversation id) ----------
-  // The conversation existence is known from Round 2, but we still need a
-  // follow-up query to load its messages. Skip entirely when there's no
-  // conversation row — most tickets don't have one.
-  const conversations = conversationsResult.data;
-  let portalConversation: Array<Record<string, unknown>> = [];
-  if (conversations?.[0]?.id) {
-    const { data: msgs } = await client
-      .from('inbox_messages')
-      .select('id, direction, sender_type, content_text, attachments, metadata, created_at')
-      .eq('conversation_id', conversations[0].id)
-      .order('created_at', { ascending: true });
-    portalConversation = msgs ?? [];
-  }
+  const requester = bundle.requester ?? null;
+  // Portal activity only applies when the ticket has an org and a requester
+  // email; the RPC returns [] otherwise.
+  const portalActivity = bundle.portal_activity ?? [];
+  const portalConversation = bundle.portal_conversation ?? [];
 
   console.log('[TicketDetail] Resolved relations:', {
     assignedAgent: assignedAgent?.name ?? null,
