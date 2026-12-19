@@ -3,7 +3,7 @@ import { redirect } from 'next/navigation';
 import { getSupabaseServerClient } from '@kit/supabase/server-client';
 
 import { requireUserInServerComponent } from '~/lib/server/require-user-in-server-component';
-import { getUserAllowedModules } from '~/lib/services/user-permissions.service';
+import { allowedModulesFromContext, getHomeContext } from '~/lib/server/home-context';
 import {
   calculateAIPerformance,
   getLatestInsights,
@@ -489,9 +489,9 @@ export default async function HomePage({ searchParams }: HomePageProps) {
   // their first allowed module so they land on something they can use.
   let redirectPath: string | null = null;
   try {
-    const client = getSupabaseServerClient();
     if (user?.id) {
-      const allowed = await getUserAllowedModules(client, user.id);
+      // Same cached get_home_context() call the layout already made.
+      const allowed = allowedModulesFromContext(await getHomeContext());
       if (allowed && !allowed.includes('dashboard')) {
         const moduleToPath: Record<string, string> = {
           inbox: '/home/inbox',
