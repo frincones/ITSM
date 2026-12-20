@@ -5,7 +5,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 // ---------------------------------------------------------------------------
 
 /** All available modules in the platform. */
-const ALL_MODULES: string[] = [
+export const ALL_MODULES: string[] = [
   'dashboard',
   'tickets',
   'problems',

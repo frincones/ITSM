@@ -1,6 +1,10 @@
 import { withI18n } from '~/lib/i18n/with-i18n';
+import {
+  allowedModulesFromContext,
+  getHomeContext,
+  roleFromContext,
+} from '~/lib/server/home-context';
 import { requireUserInServerComponent } from '~/lib/server/require-user-in-server-component';
-import { getSupabaseServerClient } from '@kit/supabase/server-client';
 
 import { SidebarNav } from './_components/sidebar-nav';
 import { HomeLayoutClient } from './_components/home-layout-client';
@@ -10,33 +14,18 @@ async function HomeLayout({ children }: React.PropsWithChildren) {
   // request, so the page below reuses this instead of asking Auth again.
   const user = await requireUserInServerComponent();
 
-  // Resolve allowed modules and user role for the current user
+  // Allowed modules and role come from one cached RPC (get_home_context),
+  // shared with the page rendered below. If it fails we keep the old
+  // fallback: every module visible, agent role.
   let allowedModules: string[] | null = null;
   let userRole: 'admin' | 'agent' | 'client' = 'agent';
-  try {
-    const client = getSupabaseServerClient();
 
-    if (user?.sub) {
-      const { getUserAllowedModules } = await import(
-        '~/lib/services/user-permissions.service'
-      );
-      // Modules and role are independent: resolve them together instead of
-      // one after the other.
-      const [modules, { data: agentRecord }] = await Promise.all([
-        getUserAllowedModules(client, user.sub),
-        client.from('agents').select('role').eq('user_id', user.sub).maybeSingle(),
-      ]);
-      allowedModules = modules;
-      if (agentRecord?.role === 'admin' || agentRecord?.role === 'supervisor') {
-        userRole = 'admin';
-      } else if (agentRecord?.role === 'agent') {
-        userRole = 'agent';
-      } else {
-        userRole = 'client';
-      }
+  if (user?.sub) {
+    const ctx = await getHomeContext();
+    if (ctx) {
+      allowedModules = allowedModulesFromContext(ctx);
+      userRole = roleFromContext(ctx);
     }
-  } catch {
-    allowedModules = null;
   }
 
   return (

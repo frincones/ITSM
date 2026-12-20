@@ -52,61 +52,31 @@ export function OrgSelector() {
   /* Fetch organizations on mount */
   useEffect(() => {
     const fetchOrgs = async () => {
+      // One request (get_org_selector, migration 00091) instead of
+      // auth.getUser() + agents + org links + organizations + one COUNT per
+      // organization, which ran on every screen because this lives in the
+      // topbar. Same rules, evaluated in SQL under the caller's RLS:
+      //  - clients (no agent row, or readonly) get their own org(s), count 0
+      //  - staff get their tenant's active orgs (restricted to their
+      //    agent_organizations links if they have any), with ticket counts.
       const supabase = getSupabaseBrowserClient();
+      // Not in the generated Database types yet (added in 00091).
+      const rpc = supabase.rpc.bind(supabase) as unknown as (
+        fn: string,
+      ) => Promise<{ data: unknown; error: { message: string } | null }>;
+      const { data, error } = await rpc('get_org_selector');
 
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
-
-      if (!user) {
+      if (error || !data) {
         setLoading(false);
         return;
       }
 
-      const { data: agent } = await supabase
-        .from('agents')
-        .select('id, tenant_id, role')
-        .eq('user_id', user.id)
-        .maybeSingle();
+      const result = data as { is_client: boolean; orgs: OrgOption[] };
+      const orgs = result.orgs ?? [];
 
-      const isClient = !agent || agent.role === 'readonly';
-
-      // Path A: client (no agent row, or readonly) → lock to their org.
-      // We also check agent_organizations because a readonly agent can
-      // be linked there instead of (or in addition to) organization_users.
-      if (isClient) {
-        const [{ data: orgUser }, { data: agentOrgs }] = await Promise.all([
-          supabase
-            .from('organization_users')
-            .select('organization:organizations(id, name, slug)')
-            .eq('user_id', user.id)
-            .eq('is_active', true)
-            .maybeSingle(),
-          agent?.id
-            ? supabase
-                .from('agent_organizations')
-                .select('organization:organizations(id, name, slug)')
-                .eq('agent_id', agent.id)
-            : Promise.resolve({ data: [] as Array<{
-                organization: { id: string; name: string; slug: string } | null;
-              }> }),
-        ]);
-
-        const orgs: { id: string; name: string; slug: string }[] = [];
-        const orgUserOrg = (orgUser?.organization ?? null) as
-          | { id: string; name: string; slug: string }
-          | null;
-        if (orgUserOrg) orgs.push(orgUserOrg);
-
-        for (const row of agentOrgs ?? []) {
-          const o = (row as { organization: { id: string; name: string; slug: string } | null }).organization;
-          if (o && !orgs.find((existing) => existing.id === o.id)) orgs.push(o);
-        }
-
+      if (result.is_client) {
         if (orgs.length > 0) {
-          setOrganizations(
-            orgs.map((o) => ({ id: o.id, name: o.name, slug: o.slug, ticket_count: 0 })),
-          );
+          setOrganizations(orgs);
           // Lock the badge only when the user has exactly one org —
           // multi-org clients still need a switcher.
           setIsOrgUser(orgs.length === 1);
@@ -115,45 +85,7 @@ export function OrgSelector() {
         return;
       }
 
-      // Path B: user is a staff agent. Filter agent_organizations by the
-      // agent's `id` (FK target) — not by user.id, which was a bug that
-      // made every staff agent see all tenant orgs.
-      const { data: agentOrgs } = await supabase
-        .from('agent_organizations')
-        .select('organization_id')
-        .eq('agent_id', agent.id);
-
-      let query = supabase
-        .from('organizations')
-        .select('id, name, slug')
-        .eq('tenant_id', agent.tenant_id)
-        .eq('is_active', true)
-        .order('name');
-
-      if (agentOrgs && agentOrgs.length > 0) {
-        const orgIds = agentOrgs.map((ao) => ao.organization_id);
-        query = query.in('id', orgIds);
-      }
-
-      const { data: orgs } = await query;
-
-      const orgsWithCounts: OrgOption[] = await Promise.all(
-        (orgs ?? []).map(async (org) => {
-          const { count } = await supabase
-            .from('tickets')
-            .select('*', { count: 'exact', head: true })
-            .eq('organization_id', org.id);
-
-          return {
-            id: org.id,
-            name: org.name,
-            slug: org.slug,
-            ticket_count: count ?? 0,
-          };
-        }),
-      );
-
-      setOrganizations(orgsWithCounts);
+      setOrganizations(orgs);
       setLoading(false);
     };
 

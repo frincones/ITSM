@@ -906,6 +906,7 @@ export function TicketListClient({
                   <TableCell>
                     <Link
                       href={`/home/tickets/${ticket.id}`}
+                      prefetch={false}
                       className="inline-flex items-center gap-1.5 text-sm font-medium text-indigo-600 hover:text-indigo-700"
                       onClick={(e) => e.stopPropagation()}
                     >
@@ -918,6 +919,7 @@ export function TicketListClient({
                   <TableCell>
                     <Link
                       href={`/home/tickets/${ticket.id}`}
+                      prefetch={false}
                       className="block max-w-md"
                       onClick={(e) => e.stopPropagation()}
                     >
@@ -1037,7 +1039,7 @@ export function TicketListClient({
                       </DropdownMenuTrigger>
                       <DropdownMenuContent align="end">
                         <DropdownMenuItem asChild>
-                          <Link href={`/home/tickets/${ticket.id}`}>View</Link>
+                          <Link href={`/home/tickets/${ticket.id}`} prefetch={false}>View</Link>
                         </DropdownMenuItem>
                         <DropdownMenuItem>Assign</DropdownMenuItem>
                         <DropdownMenuItem>Change Priority</DropdownMenuItem>

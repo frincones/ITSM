@@ -1,5 +1,8 @@
 import { getSupabaseServerClient } from '@kit/supabase/server-client';
 
+import { getHomeContext } from '~/lib/server/home-context';
+import { requireUserInServerComponent } from '~/lib/server/require-user-in-server-component';
+
 import { TicketListClient } from './_components/ticket-list-client';
 
 interface TicketsPageProps {
@@ -45,10 +48,12 @@ export default async function TicketsPage({ searchParams }: TicketsPageProps) {
   const offset = (page - 1) * limit;
 
   // Resolve current agent up-front so tab filters like "Assigned to Me" can
-  // use it when building the query below.
-  const {
-    data: { user },
-  } = await client.auth.getUser();
+  // use it when building the query below. The user comes from the cached
+  // session check the layout already ran, and the agent + org allowlist from
+  // the cached get_home_context() RPC the layout also used: no extra
+  // requests here (this was auth.getUser() + 3 queries before).
+  const user = await requireUserInServerComponent();
+  const ctx = user?.id ? await getHomeContext() : null;
 
   let currentAgentId: string | null = null;
   let isClient = false;
@@ -58,41 +63,19 @@ export default async function TicketsPage({ searchParams }: TicketsPageProps) {
   // no rows leak through.
   let allowedOrgIds: string[] | null = null;
 
-  if (user) {
-    const { data: agent } = await client
-      .from('agents')
-      .select('id, role')
-      .eq('user_id', user.id)
-      .maybeSingle();
+  if (user?.id && ctx) {
+    const agent = ctx.agent;
     currentAgentId = agent?.id ?? null;
     if (!agent || agent.role === 'readonly') isClient = true;
 
-    // Build the per-user org allowlist. We union:
+    // Per-user org allowlist, the union of:
     //   (a) organizations from organization_users (portal users)
     //   (b) organizations from agent_organizations (readonly agents
     //       explicitly linked to a customer org)
     // TDX staff (admin/supervisor/agent) with NO explicit agent_organizations
     // rows keep global access — that's the historical behavior.
-    const [{ data: orgUserRows }, { data: agentOrgRows }] = await Promise.all([
-      client
-        .from('organization_users')
-        .select('organization_id')
-        .eq('user_id', user.id)
-        .eq('is_active', true),
-      agent?.id
-        ? client
-            .from('agent_organizations')
-            .select('organization_id')
-            .eq('agent_id', agent.id)
-        : Promise.resolve({ data: [] as { organization_id: string }[] }),
-    ]);
-
-    const fromOrgUsers = (orgUserRows ?? [])
-      .map((r) => r.organization_id as string | null)
-      .filter((id): id is string => Boolean(id));
-    const fromAgentOrgs = (agentOrgRows ?? [])
-      .map((r) => r.organization_id as string | null)
-      .filter((id): id is string => Boolean(id));
+    const fromOrgUsers = ctx.active_org_user_org_ids ?? [];
+    const fromAgentOrgs = ctx.agent_org_ids ?? [];
 
     if (isClient) {
       // Clients (portal users + readonly agents) MUST be scoped. If the
